@@ -189,13 +189,14 @@ aiortc aiohttp av
 
 ### chatbot.py (AI 챗봇 서버, 포트 5001)
 
-**Google Gemini API** (`gemini-flash-latest`, 최신 Flash 모델) 기반 스마트홈 AI 어시스턴트. 정형화된 JSON API 기반 아키텍처.
+**Google Gemini API** (`gemini-2.5-flash-lite`, fallback: `gemini-2.5-flash`) 기반 스마트홈 AI 어시스턴트. 정형화된 JSON API 기반 아키텍처.
 
 ```
 pip install google-genai python-dotenv
 ```
 
-`.env` 파일에 `GEMINI_API_KEY=...` 필수 (`.env.example` 참고). 무료 한도: 1,500 RPD / 15 RPM.
+`.env` 파일에 `GEMINI_API_KEY=...` 필수 (`.env.example` 참고). 무료 한도: 1,500 RPD / 15 RPM.  
+`gemini-flash-latest`는 503 불안정 확인(2026-11-10), `gemini-2.5-flash-lite`가 속도·안정성 최적.
 
 **시리얼 포트 접근**: chatbot.py는 시리얼 포트를 직접 열지 않는다. 모든 하드웨어 제어는 app.py의 내부 API 경유.
 - `_is_aircon_on()` → `GET http://localhost:5000/api/internal/aircon-status`

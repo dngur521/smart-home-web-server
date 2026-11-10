@@ -30,8 +30,8 @@ DB_CONFIG = {
     "database": "smart_home",
 }
 APP_INTERNAL_URL  = "http://localhost:5000"
-GEMINI_MODEL      = "gemini-flash-latest"
-FALLBACK_MODEL    = "gemini-2.5-flash-lite"
+GEMINI_MODEL      = "gemini-2.5-flash-lite"
+FALLBACK_MODEL    = "gemini-2.5-flash"
 GEMINI_API_KEY    = os.environ.get("GEMINI_API_KEY", "")
 _gemini_client    = genai.Client(api_key=GEMINI_API_KEY)
 FRONTEND_ORIGIN   = os.environ.get("FRONTEND_ORIGIN", "http://localhost:5173")
@@ -77,6 +77,41 @@ def _save_session_history(session_id: str, history: list):
         )
     except Exception:
         pass
+
+# --- Gemini API Circuit Breaker ---
+class _CircuitBreaker:
+    """연속 429/RESOURCE_EXHAUSTED 에러 발생 시 일정 시간 API 호출 차단.
+    무료 Gemini API의 RPM 한도 초과 시 불필요한 재시도를 막아 쿼터를 보호한다."""
+    def __init__(self, fail_threshold: int = 4, open_duration: int = 60):
+        self._lock = threading.Lock()
+        self._failures = 0
+        self._open_until = 0.0
+        self._fail_threshold = fail_threshold
+        self._open_duration = open_duration
+
+    def is_open(self) -> bool:
+        with self._lock:
+            if 0 < self._open_until <= time.time():
+                self._failures = 0
+                self._open_until = 0.0
+            return self._open_until > time.time()
+
+    def record_failure(self):
+        with self._lock:
+            self._failures += 1
+            if self._failures >= self._fail_threshold:
+                self._open_until = time.time() + self._open_duration
+
+    def record_success(self):
+        with self._lock:
+            self._failures = 0
+            self._open_until = 0.0
+
+    def seconds_remaining(self) -> int:
+        with self._lock:
+            return max(0, int(self._open_until - time.time()))
+
+_gemini_cb = _CircuitBreaker(fail_threshold=4, open_duration=60)
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
@@ -325,6 +360,85 @@ def _format_sensor_history_result(result: dict) -> str:
     if sensor_type in ("humidity", "temp_humidity") and summary.get("humidity_avg"):
         parts.append(f"평균 습도 {summary['humidity_avg']}%")
     return ", ".join(parts) + "입니다." if parts else "해당 기간의 기록이 없습니다."
+
+
+def tool_predict_sensor(args: dict) -> dict:
+    """과거 7일 동일 시간대 ±30분 패턴 기반 온도/습도/미세먼지 예측"""
+    sensor_type = args.get("sensor", "temperature")
+    target_time_str = args.get("target_time")
+
+    try:
+        target_dt = _parse_time_arg(target_time_str) if target_time_str else (datetime.now() + timedelta(hours=3))
+    except Exception:
+        target_dt = datetime.now() + timedelta(hours=3)
+
+    target_hour = target_dt.hour
+
+    if sensor_type == "dust":
+        pm25_list, pm10_list = [], []
+        for days_back in range(1, 8):
+            past = target_dt - timedelta(days=days_back)
+            w_s = past.replace(hour=target_hour, minute=0, second=0, microsecond=0) - timedelta(minutes=30)
+            w_e = past.replace(hour=target_hour, minute=0, second=0, microsecond=0) + timedelta(minutes=30)
+            rows = _db_query("SELECT pm2_5, pm10 FROM dust_data WHERE timestamp BETWEEN %s AND %s", (w_s, w_e))
+            pm25_list.extend(r["pm2_5"] for r in rows if r.get("pm2_5") is not None)
+            pm10_list.extend(r["pm10"]  for r in rows if r.get("pm10")  is not None)
+        if not pm25_list:
+            return {"type": "predict_dust", "target_time": target_dt.strftime("%m/%d %H시"), "summary": {"message": "예측 데이터 부족"}}
+        return {
+            "type": "predict_dust",
+            "target_time": target_dt.strftime("%m/%d %H시"),
+            "summary": {
+                "pm2_5_avg": round(sum(pm25_list) / len(pm25_list), 1),
+                "pm10_avg":  round(sum(pm10_list) / len(pm10_list), 1),
+            },
+        }
+    else:
+        temp_list, hum_list = [], []
+        for days_back in range(1, 8):
+            past = target_dt - timedelta(days=days_back)
+            w_s = past.replace(hour=target_hour, minute=0, second=0, microsecond=0) - timedelta(minutes=30)
+            w_e = past.replace(hour=target_hour, minute=0, second=0, microsecond=0) + timedelta(minutes=30)
+            rows = _db_query(
+                "SELECT temperature, humidity FROM sensor_data WHERE timestamp BETWEEN %s AND %s",
+                (w_s, w_e),
+            )
+            temp_list.extend(r["temperature"] for r in rows if r.get("temperature") is not None)
+            hum_list.extend(r["humidity"]    for r in rows if r.get("humidity")    is not None)
+        if not temp_list:
+            return {"type": "predict_temp", "target_time": target_dt.strftime("%m/%d %H시"), "summary": {"message": "예측 데이터 부족"}}
+        result: dict = {
+            "type": f"predict_{sensor_type}",
+            "target_time": target_dt.strftime("%m/%d %H시"),
+            "summary": {
+                "temp_avg": round(sum(temp_list) / len(temp_list), 1),
+                "temp_min": round(min(temp_list), 1),
+                "temp_max": round(max(temp_list), 1),
+            },
+        }
+        if sensor_type in ("humidity", "temp_humidity") and hum_list:
+            result["summary"]["hum_avg"] = round(sum(hum_list) / len(hum_list), 1)
+        return result
+
+
+def _format_predict_result(result: dict) -> str:
+    summary = result.get("summary", {})
+    t_label = result.get("target_time", "예측 시각")
+    if "message" in summary:
+        return f"{t_label} 예측: {summary['message']}"
+    r_type = result.get("type", "")
+    if "dust" in r_type:
+        return (
+            f"{t_label} 미세먼지 예측: PM2.5 약 {summary['pm2_5_avg']}μg/m³, "
+            f"PM10 약 {summary['pm10_avg']}μg/m³ (최근 7일 동일 시간대 평균 기반)"
+        )
+    parts = [
+        f"{t_label} 온도 예측: 약 {summary['temp_avg']}°C "
+        f"(최저 {summary['temp_min']}°C~최고 {summary['temp_max']}°C, 최근 7일 패턴 기반)"
+    ]
+    if "hum_avg" in summary:
+        parts.append(f"습도 약 {summary['hum_avg']}%")
+    return ", ".join(parts)
 
 
 def tool_get_aircon_history(query_type: str = "recent", limit: int = 5) -> str:
@@ -599,6 +713,8 @@ def _capture_cctv_frame() -> bytes | None:
     return None
 
 def _vision_query(user_message: str, frame: bytes) -> str:
+    if _gemini_cb.is_open():
+        return "현재 AI 서비스가 혼잡하여 이미지 분석을 일시적으로 사용할 수 없습니다."
     prompt = (
         "이것은 스마트홈 실내 CCTV 이미지입니다. "
         "아래 질문에 한국어로 1~2문장으로 간결하게 답하세요.\n"
@@ -613,12 +729,42 @@ def _vision_query(user_message: str, frame: bytes) -> str:
                     genai_types.Part.from_text(text=prompt),
                 ],
             )
+            _gemini_cb.record_success()
             return response.text or "이미지를 분석할 수 없습니다."
         except Exception as e:
-            if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+            err_msg = str(e)
+            if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+                _gemini_cb.record_failure()
                 continue
             return f"이미지 분석 중 오류가 발생했습니다: {e}"
     return "현재 AI 사용량 한도로 인해 이미지 분석을 일시적으로 완료할 수 없습니다."
+
+# --- 로컬 Fallback (Gemini API 불가 시 간단한 질의 직접 처리) ---
+def _try_local_response(user_message: str) -> str | None:
+    """Circuit breaker 오픈 상태에서 간단한 질의를 Gemini 없이 처리. 처리 불가 시 None 반환."""
+    msg = user_message.strip().lower()
+
+    if msg in ("안녕", "안녕하세요", "안녕!", "hi", "hello"):
+        return "안녕하세요! 잠시 AI 서비스가 혼잡합니다. 현재 환경 정보는 바로 확인해 드릴 수 있습니다."
+
+    if any(k in msg for k in ("온도", "더워", "추워", "몇 도")) and any(k in msg for k in ("지금", "현재", "얼마")):
+        d = _fetch_system_data()
+        return f"현재 실내 온도는 {d['temp_val']}°C, 습도는 {d['hum_val']}%입니다."
+
+    if "습도" in msg and any(k in msg for k in ("지금", "현재", "얼마")):
+        d = _fetch_system_data()
+        return f"현재 실내 습도는 {d['hum_val']}%입니다."
+
+    if any(k in msg for k in ("미세먼지", "pm2", "pm10", "공기질")):
+        d = _fetch_system_data()
+        return f"현재 PM2.5 {d['pm25_val']}μg/m³, PM10 {d['pm10_val']}μg/m³입니다."
+
+    if "에어컨" in msg or "에어콘" in msg:
+        is_on = _is_aircon_on()
+        return f"에어컨은 현재 {'켜져 있습니다' if is_on else '꺼져 있습니다'}."
+
+    return None
+
 
 # --- 시스템 프롬프트 및 컨텍스트 빌더 ---
 def _fetch_system_data() -> dict:
@@ -784,6 +930,12 @@ def _build_system_prompt() -> str:
     - CCTV 실내 시각 질문 ("방에 불 켜져 있어?", "방 어때?", "실내 모습 봐줘")
     - params: {{}}
 
+12. "predict_sensor":
+   - 미래/예측 질문 ("내일 온도 어떨까?", "오늘 저녁 온도 예측해줘", "미래의 내 방 온도는?", "N시간 후 온도")
+   - 최근 7일 동일 시간대 패턴 기반으로 예측. 예측이므로 불확실성이 있음을 답변에 꼭 포함할 것.
+   - params: {{"sensor": "temperature"|"humidity"|"temp_humidity"|"dust", "target_time": "YYYY-MM-DD HH:MM:SS"}}
+   - target_time이 명확하지 않으면 현재로부터 N시간 후를 계산해서 넣을 것.
+
 [복합 명령 예시]
 - "에어컨 켜고 플래시도 켜줘" → actions: [control_aircon, control_torch]
 - "에어컨 끄고 2시간 후에 다시 켜줘" → actions: [control_aircon(off), create_aircon_schedule(on)]
@@ -805,8 +957,15 @@ def _clean_and_parse_json(text: str) -> dict:
     return json.loads(t)
 
 def _call_gemini_json(user_message: str, history: list, system_prompt: str) -> dict:
+    if _gemini_cb.is_open():
+        wait_sec = _gemini_cb.seconds_remaining()
+        return {
+            "thought": "Circuit breaker open — Gemini API rate limit exceeded",
+            "actions": [{"action": "none", "params": {}}],
+            "reply": f"현재 AI 사용량 한도에 도달해 있습니다. 약 {wait_sec}초 후 다시 시도해 주세요.",
+        }
+
     contents = []
-    # 이전 대화 기록 전달 (최근 6개)
     for h in history[-6:]:
         if isinstance(h, dict) and h.get("role") in ("user", "assistant"):
             role = "model" if h["role"] == "assistant" else "user"
@@ -823,6 +982,7 @@ def _call_gemini_json(user_message: str, history: list, system_prompt: str) -> d
 
     models_to_try = [GEMINI_MODEL, FALLBACK_MODEL]
     last_err = None
+    is_quota_error = False
 
     for model_name in models_to_try:
         delay = 2.0
@@ -833,21 +993,34 @@ def _call_gemini_json(user_message: str, history: list, system_prompt: str) -> d
                     contents=contents,
                     config=config,
                 )
+                _gemini_cb.record_success()
                 raw_text = res.text or "{}"
                 return _clean_and_parse_json(raw_text)
             except Exception as e:
                 last_err = e
                 err_msg = str(e)
                 if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+                    is_quota_error = True
+                    _gemini_cb.record_failure()
                     time.sleep(delay)
                     delay *= 2
                     continue
                 break
 
+    if is_quota_error:
+        wait_sec = _gemini_cb.seconds_remaining()
+        reply_msg = (
+            f"AI 사용량 한도에 도달했습니다. 약 {wait_sec}초 후 다시 시도해 주세요."
+            if wait_sec > 0
+            else "AI 사용량 한도에 도달했습니다. 잠시 후(약 1분) 다시 시도해 주세요."
+        )
+    else:
+        reply_msg = "AI 서비스 연결 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+
     return {
         "thought": f"Gemini API 오류: {last_err}",
         "actions": [{"action": "none", "params": {}}],
-        "reply": "AI 서비스 연결 중 일시적인 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+        "reply": reply_msg,
     }
 
 def _run_single_action(action: str, params: dict, user_message: str, reply: str) -> tuple[str, bool]:
@@ -957,6 +1130,11 @@ def _run_single_action(action: str, params: dict, user_message: str, reply: str)
         limit  = params.get("limit", 5)
         return tool_get_aircon_history(query_type=q_type, limit=limit), True
 
+    elif action == "predict_sensor":
+        sensor_type = params.get("sensor", "temperature")
+        target_time_str = params.get("target_time")
+        return _format_predict_result(tool_predict_sensor({"sensor": sensor_type, "target_time": target_time_str})), True
+
     elif action == "vision":
         frame = _capture_cctv_frame()
         if not frame:
@@ -969,6 +1147,9 @@ def _run_single_action(action: str, params: dict, user_message: str, reply: str)
 
 def _synthesize_with_gemini(user_message: str, data_results: list[str]) -> str:
     """2-pass: DB 조회 결과를 Gemini에 전달하여 자연스러운 한국어 답변 합성"""
+    if _gemini_cb.is_open():
+        return " ".join(data_results)
+
     data_text = "\n".join(f"- {r}" for r in data_results)
     synthesis_prompt = f"""다음은 사용자 질문에 대해 데이터베이스에서 조회한 결과입니다.
 이 데이터를 바탕으로 사용자의 질문에 대해 친절하고 자연스러운 한국어로 1~3문장 답변하세요.
@@ -987,14 +1168,15 @@ def _synthesize_with_gemini(user_message: str, data_results: list[str]) -> str:
                 model=GEMINI_MODEL,
                 contents=synthesis_prompt,
             )
+            _gemini_cb.record_success()
             return (res.text or "").strip()
         except Exception as e:
             if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                _gemini_cb.record_failure()
                 time.sleep(5)
                 continue
             break
-    # fallback: 데이터 결과 그대로 반환
-    return " | ".join(data_results)
+    return " ".join(data_results)
 
 
 def _execute_actions(parsed: dict, user_message: str) -> str:
@@ -1047,6 +1229,17 @@ def chat():
     else:
         session_id = str(uuid.uuid4())
         history = client_history
+
+    # Circuit breaker 오픈 상태 → 로컬 fallback 먼저 시도
+    if _gemini_cb.is_open():
+        local_reply = _try_local_response(user_message)
+        if local_reply:
+            new_history = history + [
+                {"role": "user",      "content": user_message},
+                {"role": "assistant", "content": local_reply},
+            ]
+            _save_session_history(session_id, new_history)
+            return jsonify({"reply": local_reply, "session_id": session_id})
 
     # 1. 시스템 프롬프트 구성 (데이터는 30초 캐시)
     system_prompt = _build_system_prompt()
