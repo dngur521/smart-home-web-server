@@ -1257,8 +1257,8 @@ def set_cctv_config():
 
     _write_cctv_config({"resolution": resolution, "fps": fps})
 
-    input_plugin = f"input_uvc.so -d /dev/video0 -r {resolution} -f {fps}"
-    output_plugin = "output_http.so -p 8080"
+    input_plugin = f"input_uvc.so -d /dev/cctv -r {resolution} -f {fps}"
+    output_plugin = "output_http.so -p 8080 -l 127.0.0.1"
     try:
         subprocess.run(["pm2", "delete", "cctv"], check=True, capture_output=True)
         subprocess.run(
@@ -1444,5 +1444,5 @@ if __name__ == "__main__":
     print("Aircon schedule checker started (interval: 1 min).")
 
     # Flask 서버 실행 (Node.js 포트 5000번, 모든 IP에서 접근 가능)
-    print(f"Starting server on http://0.0.0.0:{SERVER_PORT}")
-    app.run(host="0.0.0.0", port=SERVER_PORT, debug=False)
+    print(f"Starting server on http://127.0.0.1:{SERVER_PORT}")
+    app.run(host="127.0.0.1", port=SERVER_PORT, debug=False)

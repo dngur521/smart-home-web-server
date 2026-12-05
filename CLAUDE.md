@@ -15,15 +15,15 @@ A **Wemos D1 (ESP8266)** module running `Arduino/Sensor/Sensor.ino` connects to 
 pm2 start venv/bin/python3 --name backend -- app.py
 pm2 start /usr/local/bin/mjpg_streamer --name cctv -- \
   -i "/usr/local/lib/mjpg-streamer/input_uvc.so -d /dev/cctv -r 1280x960 -f 30" \
-  -o "/usr/local/lib/mjpg-streamer/output_http.so -p 8080 -w /usr/local/share/mjpg-streamer/www"
+  -o "/usr/local/lib/mjpg-streamer/output_http.so -p 8080 -l 127.0.0.1 -w /usr/local/share/mjpg-streamer/www"
 pm2 start venv/bin/python3 --name audio-rtc -- audio_webrtc.py
-pm2 start /usr/local/bin/ttyd --name ttyd -- --port 7681 --writable --base-path /console-ws bash
+pm2 start /usr/local/bin/ttyd --name ttyd -- --port 7681 --interface lo --writable --check-origin --base-path /console-ws bash
 
 # 직접 실행 (포그라운드)
 python3 app.py
 ```
 
-The server listens on `http://0.0.0.0:5000`.
+The server listens on `http://127.0.0.1:5000` (외부 접속은 nginx 경유만 허용. 5000/5001/8080/8083/7681과 MariaDB 3306 모두 127.0.0.1에만 바인딩 — 2026-12-05 보안 점검).
 
 **Prerequisites before starting:**
 - MariaDB running at `127.0.0.1:3306`, database `smart_home`, user `master`/`1234`

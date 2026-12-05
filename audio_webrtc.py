@@ -142,4 +142,4 @@ app.router.add_post('/offer', offer)
 app.router.add_route('OPTIONS', '/offer', offer)
 
 if __name__ == '__main__':
-    web.run_app(app, host='0.0.0.0', port=PORT)
+    web.run_app(app, host='127.0.0.1', port=PORT)
