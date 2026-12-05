@@ -20,6 +20,11 @@ import redis as redis_lib
 import requests
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+import logging
+
+# werkzeug의 요청 로그(INFO, 요청마다 한 줄)가 pm2 error 로그를 채우므로 끈다.
+# 경고(WARNING) 이상과 예외 traceback은 그대로 남는다.
+logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 # --- 설정 ---
 DB_CONFIG = {

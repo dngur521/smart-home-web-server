@@ -22,6 +22,11 @@ import serial
 from apscheduler.schedulers.background import BackgroundScheduler
 from flask import Flask, jsonify, make_response, request, send_from_directory
 from flask_cors import CORS
+import logging
+
+# werkzeug의 요청 로그(INFO, 1초마다 오는 상태 조회 등)가 pm2 error 로그를 채우므로 끈다.
+# 경고(WARNING) 이상과 예외 traceback은 그대로 남는다.
+logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 # --- 설정: JWT 및 보안 설정 ---
 SECRET_KEY = os.environ.get(
