@@ -68,15 +68,42 @@ _servo_lock = threading.Lock()
 
 _SERIAL_TIMEOUT = 5  # USB 끊김 시 readline()이 OS 레벨에서 영원히 블로킹되는 것을 방지
 
+def _ensure_arduino_conn() -> None:
+    """_serial_lock을 쥔 상태에서 호출. 포트를 열면 아두이노가 리셋되므로 2초 기다린다."""
+    global _serial_conn
+    if _serial_conn is None or not _serial_conn.is_open:
+        _serial_conn = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=_SERIAL_TIMEOUT)
+        time.sleep(2)  # 최초 연결 시 아두이노 리셋 대기
+        _serial_conn.reset_input_buffer()  # 리셋 중 쌓인 garbage 제거
+
+
+def _ensure_servo_conn() -> None:
+    """_servo_lock을 쥔 상태에서 호출. CH340 보드도 포트를 열면 리셋된다."""
+    global _servo_conn
+    if _servo_conn is None or not _servo_conn.is_open:
+        _servo_conn = serial.Serial(SERVO_PORT, BAUD_RATE, timeout=_SERIAL_TIMEOUT)
+        time.sleep(2)
+        _servo_conn.reset_input_buffer()
+
+
+def _warm_up_serial_ports() -> None:
+    """서버 시작 직후 두 아두이노 포트를 미리 열어, 첫 명령에서 리셋 2초를 기다리지 않게 한다."""
+    for name, lock, ensure in (("arduino", _serial_lock, _ensure_arduino_conn),
+                               ("servo", _servo_lock, _ensure_servo_conn)):
+        try:
+            with lock:
+                ensure()
+            print(f"Serial warm-up done: {name}")
+        except Exception as e:
+            print(f"Serial warm-up failed ({name}): {e}", file=sys.stderr)
+
+
 def _arduino_cmd(command: str) -> str:
     """Lock으로 동기화된 아두이노 시리얼 통신. 연결이 끊기면 재연결."""
     global _serial_conn
     with _serial_lock:
         try:
-            if _serial_conn is None or not _serial_conn.is_open:
-                _serial_conn = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=_SERIAL_TIMEOUT)
-                time.sleep(2)  # 최초 연결 시 아두이노 리셋 대기
-                _serial_conn.reset_input_buffer()  # 리셋 중 쌓인 garbage 제거
+            _ensure_arduino_conn()
             _serial_conn.write(f"{command}\n".encode("utf-8"))
             # select()로 하드 타임아웃: USB 연결이 끊겨도 readline()이 블로킹되지 않음
             ready, _, _ = select.select([_serial_conn.fileno()], [], [], _SERIAL_TIMEOUT)
@@ -99,21 +126,25 @@ def _arduino_cmd(command: str) -> str:
             raise e
 
 
-def _servo_cmd(command: str) -> None:
-    """서보 아두이노에 시리얼 명령 전송. 응답 없음."""
+def _servo_cmd(command: str, drop_if_busy: bool = False) -> bool:
+    """서보 아두이노에 시리얼 명령 전송. 응답 없음. 보냈으면 True.
+
+    drop_if_busy=True면 다른 요청이 포트를 쓰는 중(재연결 대기 등)일 때 기다리지 않고 버린다.
+    버튼을 누르고 있으면 0.2초마다 명령이 오는데, 밀린 명령이 한꺼번에 실행되는 것을 막는다.
+    """
     global _servo_conn
-    with _servo_lock:
+    if not _servo_lock.acquire(blocking=not drop_if_busy):
+        return False
+    try:
         try:
-            if _servo_conn is None or not _servo_conn.is_open:
-                _servo_conn = serial.Serial(SERVO_PORT, BAUD_RATE, timeout=_SERIAL_TIMEOUT)
-                time.sleep(2)
-                _servo_conn.reset_input_buffer()
+            _ensure_servo_conn()
             _, writable, _ = select.select([], [_servo_conn.fileno()], [], _SERIAL_TIMEOUT)
             if not writable:
                 _servo_conn.close()
                 _servo_conn = None
                 raise TimeoutError(f"Servo not writable within {_SERIAL_TIMEOUT}s")
             _servo_conn.write(f"{command}\n".encode("utf-8"))
+            return True
         except Exception as e:
             if _servo_conn:
                 try:
@@ -122,6 +153,8 @@ def _servo_cmd(command: str) -> None:
                     pass
             _servo_conn = None
             raise e
+    finally:
+        _servo_lock.release()
 
 
 SERVER_PORT = 5000  # Node.js 서버 포트 기준
@@ -778,8 +811,8 @@ def servo_move():
         return jsonify({"error": "Invalid direction. Must be left, right, up, or down."}), 400
     hw_direction = {"up": "down", "down": "up"}.get(direction, direction)
     try:
-        _servo_cmd(f"MOVE {hw_direction}")
-        return jsonify({"success": True, "direction": direction})
+        sent = _servo_cmd(f"MOVE {hw_direction}", drop_if_busy=True)
+        return jsonify({"success": True, "direction": direction, "skipped": not sent})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -1447,6 +1480,9 @@ if __name__ == "__main__":
     _apply_reboot_schedule(_read_reboot_schedule())
     scheduler.start()
     print("Aircon schedule checker started (interval: 1 min).")
+
+    # 아두이노 두 대를 미리 연결 (포트를 열 때 리셋되는 2초를 첫 명령 전에 끝낸다)
+    threading.Thread(target=_warm_up_serial_ports, daemon=True).start()
 
     # Flask 서버 실행 (Node.js 포트 5000번, 모든 IP에서 접근 가능)
     print(f"Starting server on http://127.0.0.1:{SERVER_PORT}")

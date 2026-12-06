@@ -97,7 +97,8 @@ APScheduler `BackgroundScheduler`가 실행하는 cron job 목록:
 - **Wemos D1 (ESP8266)**: WiFi HTTP server, polls `/dust` for PMS7003 data (`DUST_SENSOR_URL`)
   - 정적 IP `192.168.0.38` 고정 — `Sensor.ino`의 `WiFi.config()`로 설정 (DHCP 재할당 방지)
 - **서보 Arduino (Servo.ino)**: serial on `/dev/ttyUSB0` (CH340 클론) at 9600 baud — 영구 연결 + `threading.Lock`
-  - `_servo_cmd(command)` 헬퍼, 응답 없음 (write only). `select()`로 5초 write 타임아웃 적용
+  - `_servo_cmd(command, drop_if_busy=False)` 헬퍼, 응답 없음 (write only). `select()`로 5초 write 타임아웃 적용. 웹 UI(`/api/servo/move`)는 `drop_if_busy=True`: 포트가 사용 중이면 기다리지 않고 버린다(`skipped: true`) — 누르고 있으면 0.2초마다 오는 명령이 밀렸다가 한꺼번에 실행되는 것 방지
+- **시리얼 미리 연결**: 두 보드 모두 포트를 열면 리셋돼 2초를 기다려야 하므로, 서버 시작 시 `_warm_up_serial_ports()` 스레드가 `/dev/arduino`·`/dev/ttyUSB0`를 미리 연다 (2026-12-07, 첫 명령 지연 해결)
   - 명령: `MOVE left/right/up/down` — 연속 회전형 서보, 1회 명령 = 짧게 1회 구동
   - up/down은 하드웨어 배선 반전으로 백엔드에서 방향 swap (`up`→`down`, `down`→`up` 전송)
   - **업로드 시 반드시 `pm2 stop backend` 먼저 실행**
