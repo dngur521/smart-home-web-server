@@ -28,7 +28,7 @@ The server listens on `http://127.0.0.1:5000` (외부 접속은 nginx 경유만 
 **Prerequisites before starting:**
 - MariaDB running at `127.0.0.1:3306`, database `smart_home`, user `master`/`1234`
 - Redis running at `localhost:6379`
-- `SECRET_KEY` environment variable set (falls back to an insecure default)
+- `.env`에 `SECRET_KEY`(32자 이상 무작위, 커밋 금지)와 `COOKIE_SECURE=true` — `app.py`가 `load_dotenv()`로 읽는다. SECRET_KEY가 없으면 서버가 시작되지 않는다 (2026-12-07: 예전 기본값이 공개 저장소에 있어 토큰 위조가 가능했음)
 - React frontend built to `dist/` (the server serves `dist/index.html` for all non-API routes)
 - `DUST_SENSOR_URL` environment variable set to `http://<Wemos D1 IP>/dust`
 - `S20_HOST` environment variable set to `<S20 IP>:8282` (Termux torch server)
@@ -146,7 +146,7 @@ New users are created with `is_active = FALSE`; an admin must activate accounts 
 | DELETE | `/api/user/delete` | Yes | Delete own account |
 | POST | `/api/arduino/send-command` | Yes | Send command to Arduino, logs to `history` (프론트·챗봇 모두 이 함수 경유) |
 | GET | `/api/arduino/aircon-status` | Yes | TENT6000 빛센서로 에어컨 ON/OFF 반환 (`is_on`, `light_value`, `threshold`) |
-| GET | `/api/internal/aircon-status` | No (localhost) | chatbot.py 전용 내부 API — 127.0.0.1만 허용 |
+| GET | `/api/internal/aircon-status` | No (localhost) | chatbot.py 전용 내부 API — 127.0.0.1만 허용. **`/api/internal/*`은 nginx에서 404로 막는다** (nginx 경유 요청도 Flask에는 127.0.0.1로 보이므로 앱의 IP 검사만으로는 외부 차단이 안 됨) |
 | POST | `/api/internal/arduino/send` | No (localhost) | chatbot.py 전용 내부 API — `{"command":"SEND X,Y"}` |
 | GET | `/api/arduino/dht-sensor` | Yes | Live DHT22 reading |
 | GET | `/api/arduino/dht-history` | Yes | Paginated `sensor_data` (`?page=&limit=`) |

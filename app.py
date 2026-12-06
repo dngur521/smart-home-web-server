@@ -24,15 +24,21 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from flask import Flask, jsonify, make_response, request, send_from_directory
 from flask_cors import CORS
 import logging
+from dotenv import load_dotenv
+
+# 비밀 값(SECRET_KEY 등)은 저장소에 없는 .env에서 읽는다. pm2 환경변수가 이미 있으면 그쪽이 우선.
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 # werkzeug의 요청 로그(INFO, 1초마다 오는 상태 조회 등)가 pm2 error 로그를 채우므로 끈다.
 # 경고(WARNING) 이상과 예외 traceback은 그대로 남는다.
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 # --- 설정: JWT 및 보안 설정 ---
-SECRET_KEY = os.environ.get(
-    "SECRET_KEY", "your_super_secret_key_change_me"
-)  # 실제 환경에서는 환경 변수를 사용해야 합니다.
+# 2026-12-07: 예전에는 공개 저장소에 적힌 기본값으로 대체돼 누구나 로그인 토큰을 위조할 수 있었다.
+# 이제 .env에 SECRET_KEY가 없으면 서버를 시작하지 않는다.
+SECRET_KEY = os.environ.get("SECRET_KEY", "")
+if len(SECRET_KEY) < 32:
+    sys.exit("SECRET_KEY 환경변수(.env)가 없거나 32자 미만입니다. 서버를 시작하지 않습니다.")
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
 REFRESH_TOKEN_EXPIRE_DAYS = (
