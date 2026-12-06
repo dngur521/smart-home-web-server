@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from functools import wraps
 
 import select
+from collections import deque
 import board
 import adafruit_dht
 import bcrypt  # 비밀번호 해싱/검증
@@ -389,21 +390,44 @@ def send_command_to_arduino(command):
 
 
 # --- 2. 백그라운드 센서 데이터 저장 ---
-def read_and_save_dht_data_task():
-    """5분마다 온습도 센서 데이터를 읽고 원격 DB에 저장하는 백그라운드 작업"""
-    temperature, humidity = None, None
-    for _ in range(5):
+# DHT22는 2초에 한 번만 읽을 수 있고 자주 실패한다. 요청마다 직접 읽으면 실패 시 응답이 10초까지 걸리고
+# 여러 요청이 겹치면 서로 충돌하므로, 백그라운드 스레드 한 곳에서만 읽고 마지막 성공 값을 캐시한다.
+_dht_lock = threading.Lock()
+_dht_cache = {"temperature": None, "humidity": None, "ts": 0.0}
+_DHT_POLL_SEC = 3
+_DHT_MAX_AGE_SEC = 60  # 이보다 오래된 값은 센서 고장으로 보고 돌려주지 않는다
+
+
+def _read_dht_once() -> bool:
+    with _dht_lock:
         try:
             temperature = dht_device.temperature
             humidity = dht_device.humidity
-            if temperature is not None and humidity is not None:
-                break
         except RuntimeError:
-            time.sleep(2)
+            return False
+    if temperature is None or humidity is None:
+        return False
+    _dht_cache.update(temperature=round(temperature, 1), humidity=round(humidity, 1), ts=time.time())
+    return True
+
+
+def _dht_poll_loop() -> None:
+    while True:
+        _read_dht_once()
+        time.sleep(_DHT_POLL_SEC)
+
+
+def _get_dht_cached() -> tuple[float | None, float | None]:
+    if time.time() - _dht_cache["ts"] <= _DHT_MAX_AGE_SEC:
+        return _dht_cache["temperature"], _dht_cache["humidity"]
+    return None, None
+
+
+def read_and_save_dht_data_task():
+    """5분마다 온습도 센서 데이터를 원격 DB에 저장하는 백그라운드 작업 (캐시 값 사용)"""
+    temperature, humidity = _get_dht_cached()
     try:
         if humidity is not None and temperature is not None:
-            temperature = round(temperature, 1)
-            humidity = round(humidity, 1)
             _db_insert(
                 "INSERT INTO sensor_data (temperature, humidity, timestamp) VALUES (%s, %s, NOW())",
                 (temperature, humidity),
@@ -476,21 +500,11 @@ def handle_send_command():
 @app.route("/api/arduino/dht-sensor", methods=["GET"])
 @login_required
 def handle_get_sensor_data():
-    """실시간 온습도 데이터를 센서에서 직접 읽어 반환"""
-    temperature, humidity = None, None
-    for _ in range(5):
-        try:
-            temperature = dht_device.temperature
-            humidity = dht_device.humidity
-            if temperature is not None and humidity is not None:
-                break
-        except RuntimeError:
-            time.sleep(2)
+    """실시간 온습도 데이터 반환 (백그라운드에서 3초마다 읽은 최신 값)"""
+    temperature, humidity = _get_dht_cached()
     if humidity is not None and temperature is not None:
-        return jsonify(
-            {"temperature": round(temperature, 1), "humidity": round(humidity, 1), "status": "success"}
-        )
-    print(f"Sensor read error on /dht-sensor: DHT22 read failed after retries", file=sys.stderr)
+        return jsonify({"temperature": temperature, "humidity": humidity, "status": "success"})
+    print(f"Sensor read error on /dht-sensor: no DHT22 reading in last {_DHT_MAX_AGE_SEC}s", file=sys.stderr)
     return jsonify({"status": "error", "message": "Failed to retrieve data from sensor."}), 500
 
 
@@ -678,10 +692,43 @@ def _read_aircon_light() -> dict:
         raise ValueError(f"LIGHT 응답 파싱 실패: {repr(raw)}")
     current = value >= LIGHT_SENSOR_THRESHOLD
     _light_history.append(current)
+    _light_values.append(value)
     if len(_light_history) > _LIGHT_HISTORY_SIZE:
         _light_history = _light_history[-_LIGHT_HISTORY_SIZE:]
     is_on = _light_history.count(True) >= _LIGHT_ON_VOTES
-    return {"is_on": is_on, "light_value": value, "threshold": LIGHT_SENSOR_THRESHOLD}
+    result = {"is_on": is_on, "light_value": value, "threshold": LIGHT_SENSOR_THRESHOLD,
+              "recent_values": list(_light_values)}
+    _light_state.update(result=result, ts=time.time())
+    return result
+
+
+# 요청마다 아두이노를 읽지 않고, 백그라운드에서 0.5초마다 읽은 최근 5개(약 2.5초) 기록으로 답한다.
+# 프론트가 0.5초 간격으로 5번 묻던 것을 요청 1번으로 줄이고, 탭이 여러 개여도 시리얼 부하가 늘지 않는다.
+_LIGHT_POLL_SEC = 0.5
+_LIGHT_MAX_AGE_SEC = 5
+_light_values: deque = deque(maxlen=_LIGHT_HISTORY_SIZE)
+_light_state: dict = {"result": None, "ts": 0.0}
+
+
+def _aircon_light_poll_loop() -> None:
+    last_error = None
+    while True:
+        try:
+            _read_aircon_light()
+            if last_error:
+                print("Aircon light polling recovered", file=sys.stderr)
+            last_error = None
+        except Exception as e:
+            if str(e) != last_error:  # 같은 오류를 0.5초마다 찍지 않는다
+                print(f"Aircon light polling error: {e}", file=sys.stderr)
+            last_error = str(e)
+        time.sleep(_LIGHT_POLL_SEC)
+
+
+def _get_aircon_status() -> dict:
+    if _light_state["result"] and time.time() - _light_state["ts"] <= _LIGHT_MAX_AGE_SEC:
+        return _light_state["result"]
+    return _read_aircon_light()  # 폴링이 멈춘 경우에만 직접 읽는다
 
 
 @app.route("/api/arduino/aircon-status", methods=["GET"])
@@ -689,7 +736,7 @@ def _read_aircon_light() -> dict:
 def handle_aircon_status():
     """TENT6000 빛센서로 에어컨 켜짐 여부 실시간 판별"""
     try:
-        data = _read_aircon_light()
+        data = _get_aircon_status()
         return jsonify({"status": "success", **data}), 200
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
@@ -701,7 +748,7 @@ def handle_internal_aircon_status():
     if request.remote_addr != "127.0.0.1":
         return jsonify({"error": "forbidden"}), 403
     try:
-        return jsonify(_read_aircon_light()), 200
+        return jsonify(_get_aircon_status()), 200
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -1019,6 +1066,26 @@ def get_ssd_temp(device_name="sda"):
         return "N/A (smartctl error)"
 
 
+_io_prev: dict = {}
+_io_prev_lock = threading.Lock()
+
+
+def _io_rates_mb_per_sec() -> tuple[float, float, float, float]:
+    now, disk, net = time.monotonic(), psutil.disk_io_counters(), psutil.net_io_counters()
+    with _io_prev_lock:
+        prev = dict(_io_prev)
+        _io_prev.update(t=now, disk=disk, net=net)
+    if not prev or now - prev["t"] <= 0:
+        return 0.0, 0.0, 0.0, 0.0
+    mb = 1024 * 1024 * (now - prev["t"])
+    return (
+        (disk.read_bytes - prev["disk"].read_bytes) / mb,
+        (disk.write_bytes - prev["disk"].write_bytes) / mb,
+        (net.bytes_recv - prev["net"].bytes_recv) / mb,
+        (net.bytes_sent - prev["net"].bytes_sent) / mb,
+    )
+
+
 @app.route("/api/system/stats", methods=["GET"])
 @login_required
 def get_system_stats():
@@ -1030,9 +1097,8 @@ def get_system_stats():
         temp_str = subprocess.check_output(["vcgencmd", "measure_temp"]).decode("utf-8")
         cpu_temp = temp_str.split("=")[1].split("'")[0]
 
-        # 2. CPU 사용률 (psutil, 1초간 측정)
-        # 이 함수는 1초간 블로킹되며 정확한 사용률을 반환합니다.
-        cpu_usage = psutil.cpu_percent(interval=1)
+        # 2. CPU 사용률: 직전 호출 이후 평균 (1초 블로킹 없음, 서버 시작 시 한 번 초기화)
+        cpu_usage = psutil.cpu_percent(interval=None)
 
         # 3. 메모리 사용량 (psutil)
         mem = psutil.virtual_memory()
@@ -1045,26 +1111,9 @@ def get_system_stats():
         # 4. SSD 온도 (smartctl)
         ssd_temp = get_ssd_temp("nvme0")
 
-        # 5. Disk I/O (psutil, 1초간 측정)
-        disk_io_start = psutil.disk_io_counters()
-        # (위의 cpu_percent(interval=1)이 1초를 소비했으므로,
-        # 여기서는 time.sleep(1)을 또 쓸 필요 없이 바로 측정해도 근사치가 나옵니다)
-        disk_io_end = psutil.disk_io_counters()
-
-        disk_read_mb = (disk_io_end.read_bytes - disk_io_start.read_bytes) / (
-            1024 * 1024
-        )
-        disk_write_mb = (disk_io_end.write_bytes - disk_io_start.write_bytes) / (
-            1024 * 1024
-        )
-
-        # 6. Network I/O (psutil, 1초간 측정)
-        net_io_start = psutil.net_io_counters()
-        # (위와 동일한 이유로 1초 대기 생략)
-        net_io_end = psutil.net_io_counters()
-
-        net_down_mb = (net_io_end.bytes_recv - net_io_start.bytes_recv) / (1024 * 1024)
-        net_up_mb = (net_io_end.bytes_sent - net_io_start.bytes_sent) / (1024 * 1024)
+        # 5·6. Disk/Network I/O: 직전 호출 이후 변화량을 초당 MB로 환산
+        # (예전에는 같은 순간에 두 번 재서 빼느라 항상 0이었다)
+        disk_read_mb, disk_write_mb, net_down_mb, net_up_mb = _io_rates_mb_per_sec()
 
         # 7. Disk Usage (psutil)
         # 루트('/') 파일시스템의 사용량을 가져옵니다.
@@ -1483,6 +1532,12 @@ if __name__ == "__main__":
 
     # 아두이노 두 대를 미리 연결 (포트를 열 때 리셋되는 2초를 첫 명령 전에 끝낸다)
     threading.Thread(target=_warm_up_serial_ports, daemon=True).start()
+
+    # 온습도·에어컨 빛센서는 백그라운드에서 읽고, API는 최신 값을 바로 돌려준다
+    threading.Thread(target=_dht_poll_loop, daemon=True).start()
+    threading.Thread(target=_aircon_light_poll_loop, daemon=True).start()
+    psutil.cpu_percent(interval=None)  # 첫 /system/stats 호출의 CPU 사용률 기준점
+    _io_rates_mb_per_sec()
 
     # Flask 서버 실행 (Node.js 포트 5000번, 모든 IP에서 접근 가능)
     print(f"Starting server on http://127.0.0.1:{SERVER_PORT}")

@@ -67,7 +67,13 @@ The entire backend is a **single file**: `app.py`. There are no modules or packa
 
 두 백그라운드 스레드 태스크가 5분 정각(:00, :05, :10, …)마다 실행된다.
 
-- `read_and_save_dht_data_task()` — Raspberry Pi GPIO 26의 DHT22 센서 읽어 `sensor_data` 저장
+- `read_and_save_dht_data_task()` — DHT22 캐시 값을 `sensor_data`에 저장
+
+상시 폴링 스레드 (서버 시작 시 기동, 2026-12-07):
+
+- `_dht_poll_loop()` — DHT22를 3초마다 읽어 `_dht_cache`에 마지막 성공 값 저장. `/api/arduino/dht-sensor`와 5분 저장 작업은 센서를 직접 읽지 않고 이 캐시(60초 이내)를 쓴다. 요청마다 직접 읽으면 실패 시 응답이 10초까지 걸리고 동시 읽기가 충돌했다
+- `_aircon_light_poll_loop()` — 아두이노 `LIGHT`를 0.5초마다 읽어 최근 5개(`recent_values`)를 유지. `aircon-status` API는 이 값을 바로 반환하고, 프론트는 `recent_values` 중 하나라도 threshold 이상이면 ON으로 본다
+- `/api/system/stats` — CPU는 `cpu_percent(interval=None)`, 디스크·네트워크는 직전 호출 대비 초당 MB(`_io_rates_mb_per_sec()`)
 - `read_and_save_dust_data_task()` — Wemos D1의 `/dust` 엔드포인트 GET 후 `dust_data` 저장
 - `_schedule_next_5min(fn)` — 다음 5분 정각까지 남은 시간을 계산해 `threading.Timer`로 예약하는 공통 헬퍼
 
