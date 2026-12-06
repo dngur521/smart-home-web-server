@@ -2,6 +2,20 @@ import asyncio, fractions, json, os, subprocess, threading, time
 import av
 from aiohttp import web
 from aiortc import MediaStreamTrack, RTCPeerConnection, RTCSessionDescription, RTCConfiguration, RTCIceServer
+import aioice.ice
+
+# Tailscale(100.64.0.0/10, fd7a:115c:a1e0::/48)·docker(172.17.x) 주소로는 STUN 응답이 오지 않아
+# ICE 후보 수집이 매번 5초 타임아웃까지 기다린다. LAN·공인(srflx) 후보만으로 충분하므로 뺀다.
+_EXCLUDED_ICE_PREFIXES = ('100.', 'fd7a:115c:a1e0:', '172.17.')
+_orig_get_host_addresses = aioice.ice.get_host_addresses
+
+
+def _filtered_host_addresses(use_ipv4: bool, use_ipv6: bool) -> list[str]:
+    return [a for a in _orig_get_host_addresses(use_ipv4, use_ipv6)
+            if not a.startswith(_EXCLUDED_ICE_PREFIXES)]
+
+
+aioice.ice.get_host_addresses = _filtered_host_addresses
 
 ALSA_DEVICE     = 'plughw:CARD=U0x46d0x825,DEV=0'
 PORT            = 8083

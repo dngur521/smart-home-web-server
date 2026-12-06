@@ -104,6 +104,8 @@ APScheduler `BackgroundScheduler`가 실행하는 cron job 목록:
 - **CCTV (Logitech C270)**: `/dev/cctv` (udev 심볼릭 링크, VID:046d/PID:0825, capture 노드만 매칭), mjpg_streamer MJPG 1280x960 30fps
   - udev 룰: `/etc/udev/rules.d/99-webcam.rules` — USB 재연결 후 video 번호 변동 무관
   - **내장 마이크**: ALSA `plughw:CARD=U0x46d0x825,DEV=0` (카드 이름 기반 — 재부팅 후 카드 번호 변동 무관) — `audio_webrtc.py`(포트 8083)가 WebRTC로 스트리밍. ffmpeg subprocess → PCM 48kHz → aiortc Opus 인코딩. 시그널링: `POST /rtc-offer`. 딜레이 ~50ms
+    - ICE 후보에서 Tailscale(100.x, fd7a:…)·docker(172.17.x) 주소는 제외한다 (`_EXCLUDED_ICE_PREFIXES`). 이 주소들로는 STUN 응답이 없어 offer 처리가 매번 5초씩 걸렸다(2026-12-07, 5.0s → 0.1s)
+    - aiortc는 cryptography와 함께 올릴 것. aiortc 1.14 + cryptography 51 조합은 DTLS 핸드셰이크가 실패해 소리가 안 나온다 (현재 aiortc 1.17.2)
 - **S20 플래시라이트**: Galaxy S20에서 Termux + Termux:API + Python HTTP 서버(`~/torch-server.py`) 실행
   - `S20_HOST` 환경변수로 주소 지정 (기본값 `192.168.0.13:8282`)
   - `POST /torch/on`, `POST /torch/off` 엔드포인트를 Flask가 프록시 (`/api/torch`)
