@@ -2,12 +2,17 @@ import asyncio, fractions, json, os, subprocess, threading, time
 import av
 from aiohttp import web
 from aiortc import MediaStreamTrack, RTCPeerConnection, RTCSessionDescription, RTCConfiguration, RTCIceServer
+import ipaddress
 import aioice.ice
 
-# Tailscale(100.64.0.0/10, fd7a:115c:a1e0::/48)·docker(172.17.x) 주소로는 STUN 응답이 오지 않아
-# ICE 후보 수집이 매번 5초 타임아웃까지 기다린다. LAN·공인(srflx) 후보만으로 충분하므로 뺀다.
-_EXCLUDED_ICE_PREFIXES = ('100.', 'fd7a:115c:a1e0:', '172.17.')
+# ICE 후보 수집 속도 조정 (2026-12-07)
+# - docker(172.17.x) 주소는 쓸 일이 없으므로 후보에서 뺀다.
+# - Tailscale(100.64.0.0/10) 주소는 STUN 응답이 오지 않아 수집이 매번 5초 타임아웃까지 기다린다.
+#   하지만 Tailscale에 붙은 기기(맥북 등)는 이 후보로 바로 연결되므로 후보는 남기고 STUN 질의만 건너뛴다.
+_EXCLUDED_ICE_PREFIXES = ('172.17.',)
+_NO_STUN_NETWORK = ipaddress.ip_network('100.64.0.0/10')
 _orig_get_host_addresses = aioice.ice.get_host_addresses
+_orig_server_reflexive_candidate = aioice.ice.server_reflexive_candidate
 
 
 def _filtered_host_addresses(use_ipv4: bool, use_ipv6: bool) -> list[str]:
@@ -15,7 +20,14 @@ def _filtered_host_addresses(use_ipv4: bool, use_ipv6: bool) -> list[str]:
             if not a.startswith(_EXCLUDED_ICE_PREFIXES)]
 
 
+async def _server_reflexive_candidate(protocol, stun_server):
+    if ipaddress.ip_address(protocol.local_candidate.host) in _NO_STUN_NETWORK:
+        raise ConnectionError('Tailscale 주소는 STUN 질의를 건너뜀')  # aioice가 실패한 작업은 무시한다
+    return await _orig_server_reflexive_candidate(protocol, stun_server)
+
+
 aioice.ice.get_host_addresses = _filtered_host_addresses
+aioice.ice.server_reflexive_candidate = _server_reflexive_candidate
 
 ALSA_DEVICE     = 'plughw:CARD=U0x46d0x825,DEV=0'
 PORT            = 8083
