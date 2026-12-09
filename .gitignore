@@ -16,3 +16,5 @@ cctv_config.json
 __pycache__
 *.txt
 *.json
+# Arduino Wi-Fi 비밀 값
+Arduino/Sensor/secrets.h

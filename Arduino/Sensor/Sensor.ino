@@ -2,8 +2,12 @@
 #include <ESP8266WebServer.h>
 #include <SoftwareSerial.h>
 
-const char* ssid     = "Kam_2.4G";
-const char* password = "1!kamkurgi521";
+// Wi-Fi 이름·비밀번호는 secrets.h에 둔다 (gitignore 대상, 커밋 금지).
+// 처음 받았다면 secrets.h.example을 secrets.h로 복사해서 값을 채운 뒤 업로드.
+// Wemos(ESP8266)는 2.4GHz만 연결된다. 5GHz 전용 이름(_5G)은 쓰지 말 것.
+#include "secrets.h"
+const char* ssid     = WIFI_SSID;
+const char* password = WIFI_PASSWORD;
 
 // PMS7003: TX→D7(GPIO13), RX→D6(GPIO12)
 SoftwareSerial pmsSerial(13, 12);
@@ -71,8 +75,9 @@ void setup() {
   Serial.begin(9600);
   pmsSerial.begin(9600);
 
-  IPAddress local_IP(192, 168, 0, 38);
-  IPAddress gateway(192, 168, 0, 1);
+  // 2026-12 이사 후 Xiaomi 공유기 서브넷 (이전: 192.168.0.x)
+  IPAddress local_IP(192, 168, 31, 38);
+  IPAddress gateway(192, 168, 31, 1);
   IPAddress subnet(255, 255, 255, 0);
   WiFi.config(local_IP, gateway, subnet);
 
