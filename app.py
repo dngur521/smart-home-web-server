@@ -68,7 +68,7 @@ BAUD_RATE = 9600
 _serial_conn: serial.Serial | None = None
 _serial_lock = threading.Lock()
 
-SERVO_PORT = "/dev/ttyUSB0"
+SERVO_PORT = os.environ.get("SERVO_PORT", "/dev/ttyUSB0")  # udev로 고정한 /dev/servo 권장 (.env)
 _servo_conn: serial.Serial | None = None
 _servo_lock = threading.Lock()
 
