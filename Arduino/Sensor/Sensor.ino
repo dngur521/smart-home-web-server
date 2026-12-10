@@ -75,13 +75,15 @@ void setup() {
   Serial.begin(9600);
   pmsSerial.begin(9600);
 
-  // 2026-12 이사 후 Xiaomi 공유기 서브넷 (이전: 192.168.0.x)
-  IPAddress local_IP(192, 168, 31, 38);
-  IPAddress gateway(192, 168, 31, 1);
-  IPAddress subnet(255, 255, 255, 0);
-  WiFi.config(local_IP, gateway, subnet);
+  // 2026-12-10: 고정 IP(WiFi.config)를 쓰면 Xiaomi 공유기에서 통신이 자주 끊겨(성공률 약 40%) DHCP로 바꿈 (DHCP 시험 28/30 성공).
+  // IP는 공유기 DHCP 고정 할당으로 맞춘다: Wemos MAC 2c:f4:32:14:f2:e7 → 192.168.31.38
+  WiFi.mode(WIFI_STA);
+  WiFi.hostname("wemos-dust");
 
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  // Xiaomi 공유기(2.4GHz ch13)에서 802.11n으로 붙으면 패킷 손실이 커서 g 모드·출력 낮춤으로 안정화
+  WiFi.setPhyMode(WIFI_PHY_MODE_11G);
+  WiFi.setOutputPower(15.0);
   WiFi.begin(ssid, password);
   Serial.print("WiFi 연결 중");
   while (WiFi.status() != WL_CONNECTED) {
@@ -110,7 +112,25 @@ void setup() {
   Serial.println("웹서버 시작. /dust 로 조회 가능");
 }
 
+// Wi-Fi 상태를 5초마다 시리얼에 남기고, 끊기면 다시 연결한다 (2026-12-10 이사 후 연결 끊김 대응)
+unsigned long lastWifiCheck = 0;
+wl_status_t lastWifiStatus = WL_IDLE_STATUS;
+
+void checkWifi() {
+  if (millis() - lastWifiCheck < 5000) return;
+  lastWifiCheck = millis();
+  wl_status_t st = WiFi.status();
+  Serial.printf("[wifi] status=%d rssi=%d ch=%d ip=%s\n", st, WiFi.RSSI(), WiFi.channel(),
+                WiFi.localIP().toString().c_str());
+  if (st != WL_CONNECTED && lastWifiStatus == WL_CONNECTED) {
+    Serial.println("[wifi] 연결 끊김 → 재연결 시도");
+    WiFi.reconnect();
+  }
+  lastWifiStatus = st;
+}
+
 void loop() {
   readPMS(latestDust);
   server.handleClient();
+  checkWifi();
 }
