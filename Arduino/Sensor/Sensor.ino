@@ -1,13 +1,15 @@
 #include <ESP8266WiFi.h>
+#include <ESP8266WiFiMulti.h>
 #include <ESP8266WebServer.h>
 #include <SoftwareSerial.h>
 
 // Wi-Fi 이름·비밀번호는 secrets.h에 둔다 (gitignore 대상, 커밋 금지).
 // 처음 받았다면 secrets.h.example을 secrets.h로 복사해서 값을 채운 뒤 업로드.
 // Wemos(ESP8266)는 2.4GHz만 연결된다. 5GHz 전용 이름(_5G)은 쓰지 말 것.
+// WIFI_SSID2/WIFI_PASSWORD2는 선택이다. 공유기를 바꿀 때 옛 이름과 새 이름을 둘 다 넣어 두면
+// 잡히는 쪽에 붙는다(ESP8266WiFiMulti, 2026-12-17 Xiaomi → ipTIME 교체 대비).
 #include "secrets.h"
-const char* ssid     = WIFI_SSID;
-const char* password = WIFI_PASSWORD;
+ESP8266WiFiMulti wifiMulti;
 
 // PMS7003: TX→D7(GPIO13), RX→D6(GPIO12)
 SoftwareSerial pmsSerial(13, 12);
@@ -84,12 +86,15 @@ void setup() {
   // Xiaomi 공유기(2.4GHz ch13)에서 802.11n으로 붙으면 패킷 손실이 커서 g 모드·출력 낮춤으로 안정화
   WiFi.setPhyMode(WIFI_PHY_MODE_11G);
   WiFi.setOutputPower(15.0);
-  WiFi.begin(ssid, password);
+  wifiMulti.addAP(WIFI_SSID, WIFI_PASSWORD);
+#ifdef WIFI_SSID2
+  wifiMulti.addAP(WIFI_SSID2, WIFI_PASSWORD2);
+#endif
   Serial.print("WiFi 연결 중");
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
+  while (wifiMulti.run(10000) != WL_CONNECTED) {
     Serial.print(".");
   }
+  Serial.println("\n연결된 Wi-Fi: " + WiFi.SSID());
   Serial.println("\n연결 완료! IP: " + WiFi.localIP().toString());
 
   // /dust: 미세먼지(PMS7003) + 공기질(MQ-135) 통합 응답
@@ -120,11 +125,13 @@ void checkWifi() {
   if (millis() - lastWifiCheck < 5000) return;
   lastWifiCheck = millis();
   wl_status_t st = WiFi.status();
-  Serial.printf("[wifi] status=%d rssi=%d ch=%d ip=%s\n", st, WiFi.RSSI(), WiFi.channel(),
-                WiFi.localIP().toString().c_str());
-  if (st != WL_CONNECTED && lastWifiStatus == WL_CONNECTED) {
-    Serial.println("[wifi] 연결 끊김 → 재연결 시도");
-    WiFi.reconnect();
+  Serial.printf("[wifi] status=%d ssid=%s rssi=%d ch=%d ip=%s\n", st, WiFi.SSID().c_str(), WiFi.RSSI(),
+                WiFi.channel(), WiFi.localIP().toString().c_str());
+  if (st != WL_CONNECTED) {
+    // WiFi.reconnect()는 마지막 공유기에만 다시 붙으므로, 등록한 이름들을 다시 찾아 붙는다
+    if (lastWifiStatus == WL_CONNECTED) Serial.println("[wifi] 연결 끊김 → 등록한 Wi-Fi 다시 찾기");
+    if (wifiMulti.run(5000) == WL_CONNECTED) Serial.println("[wifi] 재연결: " + WiFi.SSID());
+    st = WiFi.status();
   }
   lastWifiStatus = st;
 }
