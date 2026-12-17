@@ -78,12 +78,12 @@ void setup() {
   pmsSerial.begin(9600);
 
   // 2026-12-10: 고정 IP(WiFi.config)를 쓰면 Xiaomi 공유기에서 통신이 자주 끊겨(성공률 약 40%) DHCP로 바꿈 (DHCP 시험 28/30 성공).
-  // IP는 공유기 DHCP 고정 할당으로 맞춘다: Wemos MAC 2c:f4:32:14:f2:e7 → 192.168.31.38
+  // IP는 공유기 DHCP 고정 할당으로 맞춘다: Wemos MAC 2c:f4:32:14:f2:e7 → 192.168.0.38 (2026-12-17 ipTIME)
   WiFi.mode(WIFI_STA);
   WiFi.hostname("wemos-dust");
 
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
-  // Xiaomi 공유기(2.4GHz ch13)에서 802.11n으로 붙으면 패킷 손실이 커서 g 모드·출력 낮춤으로 안정화
+  // (당시) Xiaomi 공유기(2.4GHz ch13)에서 802.11n으로 붙으면 패킷 손실이 커서 g 모드·출력 낮춤으로 안정화
   WiFi.setPhyMode(WIFI_PHY_MODE_11G);
   WiFi.setOutputPower(15.0);
   wifiMulti.addAP(WIFI_SSID, WIFI_PASSWORD);
